@@ -1,8 +1,8 @@
 // skland.js — 森空岛登录、请求签名与「卫戍协议」接口
 //
 // 凭证只在内存里用来换 cred，不写日志、不放进错误信息。
-import { createHash, createHmac } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { noopLogger } from './logger.js'
@@ -117,6 +117,31 @@ export function findSklandToken({ sklandDir, qq } = {}) {
   return token ? { token, qq: key, file } : null
 }
 
+function writeBindingsAtomic(dir, file, raw) {
+  mkdirSync(dir, { recursive: true })
+  if (existsSync(file)) {
+    try {
+      const bak = `${file}.bak`
+      copyFileSync(file, bak)
+      try {
+        chmodSync(bak, 0o600)
+      } catch {
+        /* ignore on Windows */
+      }
+    } catch {
+      /* 备份失败不阻塞主写入 */
+    }
+  }
+  const tmp = join(dir, `.bindings.${process.pid}.${Date.now()}.${randomBytes(3).toString('hex')}.tmp`)
+  writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 })
+  renameSync(tmp, file)
+  try {
+    chmodSync(file, 0o600)
+  } catch {
+    /* Windows 或特殊文件系统不支持 chmod 时忽略 */
+  }
+}
+
 /**
  * 把扫码得到的 token 写进 bindings.json 的对应 QQ（保留其它 QQ，权限 600）。
  * 绑定表和森空岛签到插件共用。
@@ -137,15 +162,7 @@ export function saveSklandBinding({ sklandDir, qq, token }) {
   }
   raw[key] = { token: String(token), at: new Date().toISOString() }
   try {
-    mkdirSync(dir, { recursive: true })
-    const tmp = join(dir, `.bindings.${process.pid}.${Date.now()}.tmp`)
-    writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 })
-    renameSync(tmp, file)
-    try {
-      chmodSync(file, 0o600)
-    } catch {
-      /* Windows 或特殊文件系统不支持 chmod 时忽略 */
-    }
+    writeBindingsAtomic(dir, file, raw)
   } catch (error) {
     throw new SklandError(`写森空岛绑定表失败（${file}）：${error.message}`)
   }
@@ -172,15 +189,7 @@ export function removeSklandBinding({ sklandDir, qq }) {
   if (!matchKey) return { removed: false, file }
   delete raw[matchKey]
   try {
-    mkdirSync(dir, { recursive: true })
-    const tmp = join(dir, `.bindings.${process.pid}.${Date.now()}.tmp`)
-    writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 })
-    renameSync(tmp, file)
-    try {
-      chmodSync(file, 0o600)
-    } catch {
-      /* ignore on Windows */
-    }
+    writeBindingsAtomic(dir, file, raw)
   } catch (error) {
     throw new SklandError(`更新森空岛绑定表失败（${file}）：${error.message}`)
   }

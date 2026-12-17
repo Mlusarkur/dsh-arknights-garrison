@@ -164,6 +164,10 @@ function isKoishiContext(ctx) {
   return Boolean(ctx && typeof ctx.command === 'function')
 }
 
+function hasSklandCredFiles(dir) {
+  return existsSync(join(dir, 'bindings.json')) || existsSync(join(dir, 'token.json'))
+}
+
 function resolveDefaultDirs(ctx, c) {
   const isKoishi = isKoishiContext(ctx)
   const koishiBase = typeof ctx?.baseDir === 'string' && ctx.baseDir ? ctx.baseDir : ''
@@ -177,10 +181,15 @@ function resolveDefaultDirs(ctx, c) {
   let sklandDir
   if (typeof c.sklandDir === 'string' && c.sklandDir.trim()) {
     sklandDir = c.sklandDir.trim()
+  } else if (!isKoishi) {
+    sklandDir = defaultSklandDir()
   } else {
+    const koishiSklandDir = join(dataDir, 'skland')
     const sharedDsh = defaultSklandDir()
-    if (!isKoishi || existsSync(sharedDsh)) sklandDir = sharedDsh
-    else sklandDir = join(dataDir, 'skland')
+    // 若 Koishi 持久化目录里已有绑定文件，始终优先固定使用它，避免后续安装 DSH 时目录漂移
+    if (hasSklandCredFiles(koishiSklandDir)) sklandDir = koishiSklandDir
+    else if (hasSklandCredFiles(sharedDsh)) sklandDir = sharedDsh
+    else sklandDir = koishiSklandDir
   }
   return { dataDir, sklandDir }
 }
