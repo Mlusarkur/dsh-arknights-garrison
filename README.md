@@ -1,4 +1,4 @@
-# @mlusarkur/koishi-plugin-arknights-garrison
+# koishi-plugin-arknights-garrison
 
 > 明日方舟「卫戍协议」战绩查询与渲染插件 —— **Koishi v4 + DSH 双端兼容**，支持干员头像渲染、森空岛扫码绑定、Puppeteer 优先出图与全链路本地日志。
 >
@@ -24,9 +24,9 @@
 ## 在 Koishi 中使用
 
 ### 安装与发布
-- 在 Koishi 插件市场搜索 `@mlusarkur/koishi-plugin-arknights-garrison` 安装，或发布前执行：
+- 在 Koishi 插件市场搜索 `koishi-plugin-arknights-garrison` 安装，或发布前执行：
   ```bash
-  npm publish --access public
+  npm publish
   ```
 - 推荐同时启用 `puppeteer` 插件（可选服务，未安装也会自动调用本机 Chrome / Edge / Chromium）。
 

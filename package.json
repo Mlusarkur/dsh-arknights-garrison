@@ -1,5 +1,5 @@
 {
-  "name": "@mlusarkur/koishi-plugin-arknights-garrison",
+  "name": "koishi-plugin-arknights-garrison",
   "version": "0.4.0",
   "description": "查询明日方舟「卫戍协议」战绩并渲染带干员头像战绩长图的 Koishi / DSH 双端插件；支持森空岛扫码绑定、Koishi Puppeteer 优先渲染（自动回退本地 Chrome/Edge）与全链路本地日志。",
   "type": "module",
