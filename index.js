@@ -99,7 +99,7 @@ function buildKoishiConfig(Schema) {
         .description('缓存、二维码、战绩图与日志目录；留空时 Koishi 默认用 <baseDir>/data/arknights-garrison'),
       sklandDir: Schema.string()
         .default('')
-        .description('森空岛 bindings.json 所在目录；留空时优先沿用 ~/.dsh/worlds/default/skland，否则放在 <dataDir>/skland'),
+        .description('森空岛 bindings.json 所在目录；留空时 Koishi 默认放在 <dataDir>/skland'),
       chromePath: Schema.string()
         .default('')
         .description('本地 Chrome / Edge / Chromium 可执行文件路径；留空时自动探测'),
@@ -561,7 +561,7 @@ export const TOOL_PARAMETERS = {
   qq: {
     type: 'string',
     description:
-      '网页里指定要查哪个 QQ 的森空岛绑定（对应森空岛签到插件的 bindings.json）；在 QQ 里不用传，会自动用发消息的 QQ。',
+      '网页里指定要查哪个 QQ 的森空岛绑定（对应 bindings.json）；在 QQ 里不用传，会自动用发消息的 QQ。',
   },
   uid: {
     type: 'string',

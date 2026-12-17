@@ -1,6 +1,6 @@
 # 明日方舟卫戍协议战绩 —— 插件包自带的默认配置
 #
-# 凭证默认沿用森空岛签到插件的目录（~/.dsh/worlds/default/skland）：
+# 凭证默认存放在 ~/.dsh/worlds/default/skland：
 #   - QQ 里按发言人 QQ 读 bindings.json 对应 token；没绑定会发二维码，引导用户扫码绑定
 #   - 传 qq 时读 bindings.json 里对应 QQ 的 token
 #   - 不传 qq、也不在 QQ 里时读 token.json，读不到再尝试绑定表里唯一的账号

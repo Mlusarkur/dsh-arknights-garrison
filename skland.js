@@ -18,7 +18,7 @@ const BINDING_PATH = '/api/v1/game/player/binding'
 const GARRISON_RESOURCE_PATH = '/api/ms/game/arknights/garrison/resource'
 const GARRISON_INFO_PATH = '/api/ms/game/arknights/garrison/info'
 
-// 扫码绑定（和森空岛签到插件用同一套）
+// 扫码绑定
 const SCAN_LOGIN_URL = 'https://as.hypergryph.com/general/v1/gen_scan/login'
 const SCAN_STATUS_URL = 'https://as.hypergryph.com/general/v1/scan_status'
 const SCAN_TOKEN_URL = 'https://as.hypergryph.com/user/auth/v1/token_by_scan_code'
@@ -62,7 +62,7 @@ export function loadSklandToken({ sklandDir, qq } = {}) {
     const token = typeof entry === 'string' ? entry : entry?.token
     if (!token) {
       throw new SklandError(
-        `森空岛绑定表里没有 QQ ${norm} 的登录凭证（${file}）；先到森空岛签到插件里扫码绑定`,
+        `森空岛绑定表里没有 QQ ${norm} 的登录凭证（${file}）；请先扫码绑定`,
       )
     }
     return { token, qq: norm, file }
@@ -144,7 +144,6 @@ function writeBindingsAtomic(dir, file, raw) {
 
 /**
  * 把扫码得到的 token 写进 bindings.json 的对应 QQ（保留其它 QQ，权限 600）。
- * 绑定表和森空岛签到插件共用。
  */
 export function saveSklandBinding({ sklandDir, qq, token }) {
   const dir = sklandDir || defaultSklandDir()
