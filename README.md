@@ -1,69 +1,90 @@
-# dsh-arknights-garrison
+# @mlusarkur/koishi-plugin-arknights-garrison
 
-明日方舟「卫戍协议」战绩查询 DSH 插件：读取森空岛签到插件的绑定凭证，实时查战绩，并用 Chromium 渲染一张 1200 宽的战绩长图。
+> 明日方舟「卫戍协议」战绩查询与渲染插件 —— **Koishi v4 + DSH 双端兼容**，支持干员头像渲染、森空岛扫码绑定、Puppeteer 优先出图与全链路本地日志。
+>
+> **欢迎提pr和is 企鹅群：1038464118**
 
-在 QQ 里收到指令「查询战绩」时：自动按发消息的 QQ 查森空岛绑定；没绑定就发二维码引导扫码绑定（和森空岛签到共用 `bindings.json`）；绑定后查最新战绩，图直接发到当前 QQ 会话。
+---
 
-除了让模型调用工具，插件还可以开启 **QQ 指令直连**（配置项 `qqCommand`）：插件自己连机器人账号的 OneBot WebSocket，私聊和群里 @ 机器人的消息都会监听；去掉 @ 和空白后整条消息等于「查询战绩」时直接查询并把二维码/战绩图发回（群里会 @ 发送者），不经过模型，因此不会带出人格化回复。
+## 核心特性
 
-## 工具
+- **零额外 npm 运行时依赖**：仅使用 Node 内置模块 + 随包附带的 `qrcode-generator`（MIT），开箱即用。
+- **Koishi + DSH 双宿主自动识别**：
+  - **Koishi**：提供完整 Web Console 配置表单（`Config` Schema）、`查询战绩` / `绑定森空岛` / `解绑森空岛` 指令；检测到 `koishi-plugin-puppeteer` 时**优先复用 Puppeteer 渲染**，未安装或失败时自动回退本地 Chrome / Edge / Chromium（全面支持 Windows / Linux / macOS）。
+  - **DSH**：完整保留 `arknights_garrison` 工具、HTTP 图片路由、系统提示词与 `qqCommand` OneBot WS 直连。
+- **干员头像战绩长图（1200px）**：
+  - 干员头像优先走鹰角官方 CDN（`web.hycdn.cn`，按精二状态优先 `#2` 并自动回退 `#1`），缺失时无缝回退 **PRTS Wiki** 媒体源（`media.prts.wiki`），全部图标与头像本地磁盘缓存 30 天；
+  - 头像下方居中展示干员名称（自动适配长名防截断），左上角等阶星级、右上角装备图标、右下角「精锐」徽章。
+- **全链路日志生成流**：
+  - 每次查询分配独立 8 位 `traceId`，串联鉴权、角色绑定、战绩接口、静态资源加载、渲染与消息发送全阶段耗时；
+  - 同步输出到宿主日志（Koishi `ctx.logger` / 控制台）并按天轮转写入 `<dataDir>/logs/YYYY-MM-DD.log`（默认保留 14 天，所有 `token` / `cred` / `sign` / `access_token` 自动脱敏）。
 
-`arknights_garrison`
+---
 
-| 参数 | 说明 |
-| --- | --- |
-| `qq` | 用哪个 QQ 的森空岛凭证（`bindings.json` 的 key）；只在网页/脚本里生效，QQ 对话里自动用发言人 QQ |
-| `uid` | 明日方舟角色 UID；不传用该凭证绑定列表里的第一个角色 |
-| `limit` | 图里展示最近几场（1–10），默认 6 |
-| `mode` | `all` / `single` / `multi` |
-| `activityId` | 卫戍协议活动 ID 或版本 ID，默认用最新活动 |
-| `render` | 是否出图，默认 `true`；`false` 只返回文字摘要 |
-| `refresh` | 忽略资源缓存（默认缓存 6 小时）重新拉取 |
+## 在 Koishi 中使用
 
-返回的工具结果带 `attachments`（PNG 图片，扫码时是 GIF 二维码）和文字摘要；图片也会保存在 `dataDir/out/`。
+### 安装与发布
+- 在 Koishi 插件市场搜索 `@mlusarkur/koishi-plugin-arknights-garrison` 安装，或发布前执行：
+  ```bash
+  npm publish --access public
+  ```
+- 推荐同时启用 `puppeteer` 插件（可选服务，未安装也会自动调用本机 Chrome / Edge / Chromium）。
 
-## QQ 指令与绑定
+### 指令列表
 
-- 模型方式：听到「查询战绩」（或「查一下战绩」）即调用本工具，模型把工具结果整理给用户。
-- 直连方式（`qqCommand.enabled: true`）：插件用机器人账号的 OneBot 配置连上 WS，监听私聊消息和群里 @ 机器人的消息；把 @、空白和句末标点去掉后等于 `查询战绩`（可带前导 `/`）就触发。群里必须 @ 机器人，只发文字不触发。触发时不带会话身份调用工具的 `execute({ qq: 发送者QQ })` → 结果由图 / 二维码 / 失败文字组成 → 私聊用 `send_private_msg` 发回发送者，群聊用 `send_group_msg` 发回群并 @ 发送者。全程不经过模型；同一账号的多个指令串行处理，断线 3–30 秒重连。触发消息里 `message` 数组的 `text` 段、字符串/CQ 码形式的 @ 和文本都能识别。
-- 没有绑定森空岛：工具会生成森空岛扫码登录二维码（内容来自鹰角通行证扫码接口），把二维码图发到当前 QQ 并给文字扫码步骤。
-- 扫码确认后，在同一个 QQ 再发一次「查询战绩」：工具查扫码状态、换 token、写进共用绑定表 `bindings.json[QQ]`，然后同一次调用里继续查战绩。
-- 二维码/扫码状态在 `dataDir/pending-skland.json` 里按 QQ 记录，15 分钟内有效；扫码状态每轮都会实时向鹰角查询。实测 `scan_status` 要到约 3 分钟才返回 102（已失效），但 App 侧二维码更早就不能扫了，所以超过 100 秒仍未扫的旧码，再发「查询战绩」时会直接换一张新码；已扫待确认（101）或已确认（0）的码优先走绑定，不会被换掉。
-- 直连方式发图：先试 `imageUrl`（HTTP 图片路由），失败改 base64 图片，再失败发文字；再失败只把错误写日志。模型方式仍保留原有 `pushImageToOneBot` 的 `[[img:<URL>]]` 兜底。
+| 指令 | 别名 | 说明 |
+| :--- | :--- | :--- |
+| `查询战绩 [mode]` | `卫戍战绩`、`garrison` | 查询当前账号最近战绩并渲染长图；`mode` 可传 `单人`/`联机`/`single`/`multi` |
+| `查询战绩.绑定` | `绑定森空岛` | 生成或检查森空岛扫码绑定二维码；加 `-f` 强制刷新重绑 |
+| `查询战绩.解绑` | `解绑森空岛` | 解除当前账号的本地森空岛绑定 |
 
-## 凭证
+主指令常用选项：
+- `-l, --limit <1-10>`：展示最近几场，默认 `6`
+- `-m, --mode <all|single|multi|单人|联机>`：筛选对局模式
+- `-u, --uid <uid>`：指定明日方舟角色 UID
+- `-a, --activityId <id>`：指定活动 ID 或版本 ID
+- `-t, --text`：仅返回文字摘要不出图
+- `-r, --refresh`：忽略资源缓存重新拉取
 
-默认从 `~/.dsh/worlds/default/skland/` 读取：
+### 扫码绑定流程
+1. 未绑定时发送 `查询战绩`（或 `绑定森空岛`），机器人会直接发送森空岛扫码登录二维码；
+2. 使用森空岛 App「扫一扫」并在手机上确认；
+3. 再发一次 `查询战绩`，自动完成绑定（写入 `bindings.json`，权限 `0600`）并在本次直接返回最新战绩图。
+4. 二维码超过 100 秒未扫或失效（102）时，重发指令会自动换新码。
 
-- QQ 对话里：按发言人 QQ 读 `bindings.json` 里的 `token`；没绑定走扫码绑定；
-- 网页/脚本里传了 `qq`：`bindings.json` 里该 QQ 的 `token`；没绑定同样返回二维码；
-- 都没指定：先读 `token.json`，没有则用绑定表里唯一的账号。
+---
 
-凭证不会写进工具结果、日志或图片；扫码绑定写回 `bindings.json` 时保留其它账号并保持 600 权限。
+## 日志生成流与排查
 
-## 配置
+- **宿主日志**：在 Koishi 中自动接入 `ctx.logger('arknights-garrison')`，直接在 Koishi 控制台「日志」页可见。
+- **本地按天日志文件**：默认写入 `<dataDir>/logs/YYYY-MM-DD.log`（默认保留 14 天，超期自动清理）。
+- **日志格式示例**：
+  ```text
+  2026-12-18 01:40:12.345 [INFO ] [a1b2c3d4] [koishi.onebot] 请求开始 {"userKey":"123456","mode":"all","render":true}
+  2026-12-18 01:40:12.820 [INFO ] [a1b2c3d4] [skland.auth] 森空岛登录鉴权成功 {"durationMs":475,"userId":"..."}
+  2026-12-18 01:40:13.210 [INFO ] [a1b2c3d4] [render.assets] 静态图片资源加载完成 {"durationMs":180,"icons":12,"avatars":27,"prtsFallbacks":0,"diskHits":39}
+  2026-12-18 01:40:13.950 [INFO ] [a1b2c3d4] [render.puppeteer] Koishi Puppeteer 渲染完成 {"durationMs":710,"width":1200,"height":1588,"bytes":451200}
+  ```
+- 查询出错时，若开启 `showTraceOnError`（默认开启），回复末尾会附带 `（排查编号：a1b2c3d4）`，可直接按该 `traceId` 在日志文件中过滤定位全过程。
+- 如需查看每个接口与每张资源的详细拉取过程，可将配置项 `log.level` 调整为 `debug`。
 
-`cordis.patch.yml` 里可覆盖：
+---
 
-- `sklandDir`：森空岛凭证目录，默认 `~/.dsh/worlds/default/skland`
-- `dataDir`：缓存、扫码状态和输出目录，默认 `~/.dsh/arknights-garrison`
-- `chromePath`：Chromium 路径；不填时自动在 `~/.cache/ms-playwright`、系统路径里找
-- `publicBaseUrl`：拼 QQ 图片链接用的公网地址（如 `http://10.2.0.12:8083`）；不填用 `ctx.webServer.getOrigin()`
-- `oneBotConfig`：指定 OneBot 配置文件（读 `httpServers` 和 `wsServers`）；不填按机器人 QQ 号在 `~/snowluma*/data/config/onebot.json` 里探测
-- `qqCommand.enabled`：开启 QQ 指令直连，默认 `false`
-- `qqCommand.accountId`：机器人 QQ 号（要监听哪个 OneBot 账号，例如 `'1362216081'`）
-- `qqCommand.command`：触发指令，默认 `查询战绩`
-- `qqCommand.wsUrl` / `qqCommand.accessToken`：可选，覆盖 OneBot 配置里的 WS 地址/令牌；不填用配置里的 `wsServers`（令牌走 query `access_token`）
+## 在 DSH 中使用
 
-HTTP 图片路由：`GET /api/arknights-garrison/file/<文件名>`（`<dataDir>/out`、`<dataDir>/qr` 里的随机文件名，不鉴权、`no-store`），只允许 GET/HEAD。
+保留完整 DSH 工具与配置兼容：
 
-## 渲染
+- 工具名：`arknights_garrison`（参数：`qq`、`uid`、`limit`、`mode`、`activityId`、`render`、`refresh`）
+- HTTP 图片路由：`GET /api/arknights-garrison/file/<文件名>`
+- 凭证目录：默认 `~/.dsh/worlds/default/skland`（Koishi 下若该目录不存在，则默认保存在 `<dataDir>/skland`）
+- QQ 指令直连：可在 `cordis.patch.yml` 中配置 `qqCommand.enabled: true` 与 `qqCommand.accountId`（在 Koishi 中请保持关闭）
 
-- 只依赖 Node 内置模块和本机 Chromium，不引入额外 npm 包；二维码用随插件附带的 `qrcode-generator`（MIT，`vendor/`）；
-- 模板固定高度（每场 168px + 10px 间距），先按模型计算高度再截整页；
-- 队伍/盟约图标、装备图标和玩家头像会下载到 `<dataDir>/cache/img/` 缓存 30 天；
-- 干员卡不用干员立绘（森空岛公开资源里没有干员头像），用职业配色 + 等阶星 + 名字 + 装备图标展示。
+---
 
-## 数据来源
+## 数据来源与反馈
 
-森空岛（skland）接口 `garrison/info`、`garrison/resource`、`game/player/binding`；扫码登录走鹰角通行证 `gen_scan/login`、`scan_status`、`token_by_scan_code`。接口字段参考 [Skland_API](https://github.com/Mlusarkur/Skland_API)。
+- 森空岛（skland）接口：`garrison/info`、`garrison/resource`、`game/player/binding`
+- 鹰角通行证扫码接口：`gen_scan/login`、`scan_status`、`token_by_scan_code`
+- 干员头像：鹰角官方静态资源 CDN（`web.hycdn.cn`）+ PRTS Wiki 媒体源（`media.prts.wiki`）自动兜底
+- 接口字段参考 [Skland_API](https://github.com/Mlusarkur/Skland_API)
+- **欢迎提pr和is 企鹅群：1038464118**

@@ -3,13 +3,14 @@
 // 只用 Node 内置模块：插件是以本地链接装进 profile 的，裸包解析不到宿主那层的依赖。
 import { createHash, randomBytes } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { constants } from 'node:fs'
+import { constants, existsSync, statSync } from 'node:fs'
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { pickActivity } from './skland.js'
+import { noopLogger } from './logger.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -104,19 +105,52 @@ function resourceMaps(resource) {
   return maps
 }
 
+const CHAR_AVATAR_BASE = 'https://web.hycdn.cn/arknights/game/assets/char_skin/avatar'
+const PRTS_MEDIA_BASE = 'https://media.prts.wiki'
+
+function prtsAvatarUrl(charName, suffix = '') {
+  const clean = String(charName || '').trim().replace(/\s+/g, '_')
+  if (!clean || clean === '?') return ''
+  const fileName = `头像_${clean}${suffix}.png`
+  const md5 = createHash('md5').update(fileName).digest('hex')
+  return `${PRTS_MEDIA_BASE}/${md5[0]}/${md5.slice(0, 2)}/${encodeURIComponent(fileName)}`
+}
+
+function charAvatarUrls(charId, charName, evolvePhase) {
+  const urls = []
+  const id = String(charId || '').trim()
+  if (id) {
+    const phases = evolvePhase >= 2 ? ['#2', '#1'] : ['#1', '#2']
+    for (const suffix of phases) {
+      urls.push(`${CHAR_AVATAR_BASE}/${encodeURIComponent(`${id}${suffix}`)}.png`)
+    }
+  }
+  const prtsSuffixes = evolvePhase >= 2 ? ['_2', ''] : ['', '_2']
+  for (const suffix of prtsSuffixes) {
+    const url = prtsAvatarUrl(charName, suffix)
+    if (url) urls.push(url)
+  }
+  return urls
+}
+
 function mapSquadEntry(entry, maps) {
   const info = entry?.chessInfo || {}
   const profession = String(info.charProfession || '').toUpperCase()
   const equipId = entry?.equips?.[0]?.equipId
   const equip = equipId ? maps.equips.get(String(equipId)) : null
+  const charId = String(entry?.charId || info.charId || '').trim()
+  const charName = String(info.charName || entry?.charName || charId || '?')
+  const evolvePhase = num(info.evolvePhase)
   return {
-    name: String(info.charName || entry?.charName || entry?.charId || '?'),
+    charId,
+    name: charName,
     profession,
     professionLabel: PROFESSION_LABELS[profession] || (profession ? profession : '未知'),
     professionClass: `p-${PROFESSION_CLASSES[profession] || 'unknown'}`,
     level: num(info.chessLevel),
     elite: num(entry?.mergeLevel) > 0,
     equipIcon: equip?.icon || '',
+    avatarUrls: charAvatarUrls(charId, charName, evolvePhase),
   }
 }
 
@@ -182,7 +216,16 @@ function mapRecord(record, resource) {
 /**
  * @param {{ info: any, resources: any[], activityId?: string, limit?: number, mode?: string, qq?: string }} input
  */
-export function buildGarrisonModel({ info, resources, activityId, limit = 6, mode = 'all', qq = '', uid = '' } = {}) {
+export function buildGarrisonModel({
+  info,
+  resources,
+  activityId,
+  limit = 6,
+  mode = 'all',
+  qq = '',
+  uid = '',
+  isOfficial,
+} = {}) {
   const list = Array.isArray(resources) ? resources : []
   const activity = pickActivity(list, activityId)
   const latest = list[0] || activity
@@ -261,7 +304,7 @@ export function buildGarrisonModel({ info, resources, activityId, limit = 6, mod
       name: String(user.name || '未命名博士'),
       level: num(user.level),
       uid: String(user.uid || user.uidStr || uid || ''),
-      isOfficial: Boolean(user.isOfficial),
+      isOfficial: Boolean(user.isOfficial ?? isOfficial),
       avatarUrl: user.avatar?.url || '',
       qq: qq ? String(qq) : '',
     },
@@ -301,20 +344,28 @@ export function buildGarrisonModel({ info, resources, activityId, limit = 6, mod
 
 const sha1 = (value) => createHash('sha1').update(value).digest('hex')
 
-export function createImageLoader({ cacheDir, fetchImpl = globalThis.fetch, ttlMs = IMAGE_TTL_MS } = {}) {
+export function createImageLoader({ cacheDir, fetchImpl = globalThis.fetch, ttlMs = IMAGE_TTL_MS, logger } = {}) {
   const mem = new Map()
   const dir = join(cacheDir, 'img')
+  const log = logger || noopLogger()
+  const metrics = { memHits: 0, diskHits: 0, downloaded: 0, failed: 0 }
 
-  return async function loadImage(url) {
+  async function loadImage(url) {
     const clean = String(url || '').trim()
     if (!clean || !/^https?:\/\//i.test(clean)) return ''
-    if (mem.has(clean)) return mem.get(clean)
+    if (mem.has(clean)) {
+      metrics.memHits++
+      return mem.get(clean)
+    }
 
     const pending = (async () => {
       const file = join(dir, sha1(clean) + '.json')
       try {
         const cached = JSON.parse(await readFile(file, 'utf8'))
-        if (cached?.data && Date.now() - num(cached.at) < ttlMs) return cached.data
+        if (cached?.data && Date.now() - num(cached.at) < ttlMs) {
+          metrics.diskHits++
+          return cached.data
+        }
       } catch {
         /* 第一次下这张图 */
       }
@@ -323,16 +374,30 @@ export function createImageLoader({ cacheDir, fetchImpl = globalThis.fetch, ttlM
           signal: AbortSignal.timeout(12_000),
           headers: { 'user-agent': 'Skland/1.32.1 (com.hypergryph.skland; build:103201004; Android 33; )' },
         })
-        if (!response.ok) return ''
+        if (!response.ok) {
+          metrics.failed++
+          log.debug('资源图片 HTTP 非 200', { status: response.status, url: clean })
+          return ''
+        }
         const mime = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
-        if (!mime.startsWith('image/')) return ''
+        if (!mime.startsWith('image/')) {
+          metrics.failed++
+          log.debug('资源响应非图片类型', { mime, url: clean })
+          return ''
+        }
         const buffer = Buffer.from(await response.arrayBuffer())
-        if (!buffer.length || buffer.length > 4 * 1024 * 1024) return ''
+        if (!buffer.length || buffer.length > 4 * 1024 * 1024) {
+          metrics.failed++
+          return ''
+        }
         const data = `data:${mime};base64,${buffer.toString('base64')}`
         await mkdir(dir, { recursive: true })
         await writeFile(file, JSON.stringify({ at: Date.now(), url: clean, data }), 'utf8')
+        metrics.downloaded++
         return data
-      } catch {
+      } catch (error) {
+        metrics.failed++
+        log.debug('资源图片下载异常', { url: clean, error: error?.message || String(error) })
         return ''
       }
     })()
@@ -342,6 +407,9 @@ export function createImageLoader({ cacheDir, fetchImpl = globalThis.fetch, ttlM
     mem.set(clean, result)
     return result
   }
+
+  loadImage.metrics = metrics
+  return loadImage
 }
 
 function assetUrls(model) {
@@ -360,12 +428,57 @@ function assetUrls(model) {
   return [...urls]
 }
 
-async function loadAssets(model, loadImage) {
+function squadAvatarChains(model) {
+  const chains = new Map()
+  for (const record of model.records) {
+    for (const member of record.squad) {
+      if (Array.isArray(member.avatarUrls) && member.avatarUrls.length) {
+        const key = member.avatarUrls[0]
+        if (!chains.has(key)) chains.set(key, member.avatarUrls)
+      }
+    }
+  }
+  return [...chains.entries()]
+}
+
+export async function loadAssets(model, loadImage, { logger } = {}) {
+  const log = logger || noopLogger()
+  const t0 = Date.now()
   const assets = new Map()
   const urls = assetUrls(model)
-  const values = await Promise.all(urls.map((url) => loadImage(url)))
+  const chains = squadAvatarChains(model)
+  let prtsFallbacks = 0
+  let avatarMissing = 0
+  const [values, avatarValues] = await Promise.all([
+    Promise.all(urls.map((url) => loadImage(url))),
+    Promise.all(
+      chains.map(async ([key, candidates]) => {
+        for (const url of candidates) {
+          const data = await loadImage(url)
+          if (data) {
+            if (url.startsWith(PRTS_MEDIA_BASE)) prtsFallbacks++
+            return [key, data]
+          }
+        }
+        avatarMissing++
+        log.debug('干员头像全部候选源加载失败，将降级为文字卡', { primaryUrl: key })
+        return [key, '']
+      }),
+    ),
+  ])
   urls.forEach((url, index) => {
     if (values[index]) assets.set(url, values[index])
+  })
+  for (const [key, data] of avatarValues) {
+    if (data) assets.set(key, data)
+  }
+  log.info('静态图片资源加载完成', {
+    durationMs: Date.now() - t0,
+    icons: urls.length,
+    avatars: chains.length,
+    prtsFallbacks,
+    avatarMissing,
+    ...(loadImage.metrics || {}),
   })
   return assets
 }
@@ -407,7 +520,25 @@ function squadCard(member, assets) {
   const equip = member.equipIcon
     ? img(member.equipIcon, assets, 'op-equip', '装备')
     : ''
+  const avatarKey = member.avatarUrls?.[0] || ''
+  const avatarData = avatarKey ? assets.get(avatarKey) : ''
   const units = textUnits(member.name)
+  if (avatarData) {
+    const captionSize = units <= 4.5 ? 11.5 : units <= 6.2 ? 10 : 9
+    return `<div class="op op-has-avatar ${member.professionClass}${member.elite ? ' is-elite' : ''}" title="${esc(member.name)}">
+    <div class="op-portrait">
+      <img class="op-avatar" src="${avatarData}" alt="${esc(member.name)}">
+      <div class="op-portrait-top">
+        <span class="op-stars">${stars || '·'}</span>
+        ${equip ? `<span class="op-equip-badge">${equip}</span>` : ''}
+      </div>
+      ${member.elite ? '<span class="op-elite op-portrait-elite">精锐</span>' : ''}
+    </div>
+    <div class="op-bottom">
+      <span class="op-caption" style="font-size:${captionSize}px">${esc(member.name)}</span>
+    </div>
+  </div>`
+  }
   const multi = units > 4.35
   const size = units <= 4.35 ? 16 : units <= 6.3 ? 11.5 : units <= 10.6 ? 12.5 : 11
   const nameClass = multi ? 'op-name multi' : 'op-name'
@@ -783,8 +914,49 @@ export function buildGarrisonHtml(model, assets = new Map()) {
     border: 1px solid rgba(232,194,122,.55); border-radius: 3px;
     color: #e8c27a; background: rgba(232,194,122,.08);
   }
+  .op.op-has-avatar { padding: 0; background: #0c1424; }
+  .op.op-has-avatar.is-elite { border-color: rgba(232,194,122,.52); box-shadow: inset 0 0 0 1px rgba(232,194,122,.18); }
+  .op-portrait { position: relative; width: 100%; height: 73px; overflow: hidden; background: #0d1626; }
+  .op-avatar { width: 100%; height: 100%; object-fit: cover; object-position: center top; display: block; }
+  .op-portrait::before {
+    content: ''; position: absolute; inset: 0 0 auto 0; height: 28px;
+    background: linear-gradient(180deg, rgba(6,10,18,.78), rgba(6,10,18,0));
+    pointer-events: none; z-index: 1;
+  }
+  .op-portrait-top {
+    position: absolute; top: 3px; left: 4px; right: 3px; z-index: 2;
+    display: flex; align-items: flex-start; justify-content: space-between;
+  }
+  .op-portrait-elite {
+    position: absolute; right: 3px; bottom: 3px; z-index: 2;
+    background: rgba(14,10,4,.84); border-color: rgba(232,194,122,.72); color: #f2d493;
+  }
+  .op.op-has-avatar .op-stars {
+    padding: 1px 4px; border-radius: 4px;
+    background: rgba(6,10,18,.68);
+    text-shadow: 0 1px 2px rgba(0,0,0,.9);
+    line-height: 11px;
+  }
+  .op-equip-badge {
+    width: 20px; height: 20px; border-radius: 4px;
+    background: rgba(6,10,18,.76); border: 1px solid rgba(232,194,122,.35);
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .op.op-has-avatar .op-equip { width: 16px; height: 16px; margin-top: 0; }
+  .op.op-has-avatar .op-bottom {
+    height: 20px; padding: 0 3px;
+    justify-content: center;
+    background: rgba(8,13,24,.95);
+    border-top: 1px solid rgba(255,255,255,.08);
+  }
+  .op-caption {
+    display: block; max-width: 100%;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    font-weight: 700; color: #e8eef7; letter-spacing: 0; line-height: 1;
+    text-align: center;
+  }
   .squad-empty {
-    width: 420px; height: 96px; flex: none;
+    width: 691px; height: 96px; flex: none;
     border: 1px dashed rgba(150,175,210,.2); border-radius: 8px;
     display: flex; align-items: center; justify-content: center;
     font-size: 12px; color: #7d90a8;
@@ -935,42 +1107,82 @@ export function buildGarrisonHtml(model, assets = new Map()) {
 </html>`
 }
 
-// ---------- Chromium 截图 ----------
+// ---------- Chromium / Puppeteer 截图 ----------
+
+async function collectPlaywrightBrowsers(baseDir, candidates) {
+  try {
+    const entries = await readdir(baseDir)
+    const chromium = entries.filter((name) => name.startsWith('chromium-')).sort().reverse()
+    for (const name of chromium) {
+      if (process.platform === 'win32') {
+        candidates.push(join(baseDir, name, 'chrome-win', 'chrome.exe'))
+        candidates.push(join(baseDir, name, 'chrome-win64', 'chrome.exe'))
+      } else if (process.platform === 'darwin') {
+        candidates.push(join(baseDir, name, 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'))
+        candidates.push(join(baseDir, name, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'))
+      } else {
+        candidates.push(join(baseDir, name, 'chrome-linux64', 'chrome'))
+        candidates.push(join(baseDir, name, 'chrome-linux', 'chrome'))
+      }
+    }
+    const headless = entries.filter((name) => name.startsWith('chromium_headless_shell-')).sort().reverse()
+    for (const name of headless) {
+      if (process.platform === 'win32') {
+        candidates.push(join(baseDir, name, 'chrome-win', 'headless_shell.exe'))
+      } else if (process.platform !== 'darwin') {
+        candidates.push(join(baseDir, name, 'chrome-headless-shell-linux64', 'chrome-headless-shell'))
+      }
+    }
+  } catch {
+    /* 没有 playwright 缓存目录就忽略 */
+  }
+}
 
 export async function findChrome(explicit) {
   const candidates = []
   if (explicit) candidates.push(explicit)
   if (process.env.DSH_GARRISON_CHROME) candidates.push(process.env.DSH_GARRISON_CHROME)
-  candidates.push(
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  )
-  try {
-    const base = join(homedir(), '.cache', 'ms-playwright')
-    const entries = await readdir(base)
-    const chromium = entries.filter((name) => name.startsWith('chromium-')).sort().reverse()
-    for (const name of chromium) {
-      candidates.push(join(base, name, 'chrome-linux64', 'chrome'))
-      candidates.push(join(base, name, 'chrome-linux', 'chrome'))
-    }
-    const headless = entries.filter((name) => name.startsWith('chromium_headless_shell-')).sort().reverse()
-    for (const name of headless) {
-      candidates.push(join(base, name, 'chrome-headless-shell-linux64', 'chrome-headless-shell'))
-    }
-  } catch {
-    /* 没有 playwright 缓存目录就只用系统路径 */
+  if (process.platform === 'win32') {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files'
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
+    const local = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+    candidates.push(
+      join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    )
+    await collectPlaywrightBrowsers(join(local, 'ms-playwright'), candidates)
+    await collectPlaywrightBrowsers(join(homedir(), '.cache', 'ms-playwright'), candidates)
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    )
+    await collectPlaywrightBrowsers(join(homedir(), 'Library', 'Caches', 'ms-playwright'), candidates)
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+    )
+    await collectPlaywrightBrowsers(join(homedir(), '.cache', 'ms-playwright'), candidates)
   }
+  const accessMode = process.platform === 'win32' ? constants.F_OK : constants.X_OK
   for (const candidate of candidates) {
+    if (!candidate) continue
     try {
-      await access(candidate, constants.X_OK)
+      await access(candidate, accessMode)
       return candidate
     } catch {
       /* 试下一个 */
     }
   }
-  throw new Error('找不到 Chromium / Chrome，没法把战绩模板截成图片（可用 chromePath 配置指定）')
+  throw new Error('找不到 Chromium / Chrome / Edge，没法把战绩模板截成图片（可用 chromePath 配置指定，或在 Koishi 安装 puppeteer 插件）')
 }
 
 function pngSize(buffer) {
@@ -978,27 +1190,157 @@ function pngSize(buffer) {
   return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) }
 }
 
+function hasPngEnd(buffer) {
+  return buffer.length >= 32 && buffer.subarray(buffer.length - 12).includes(Buffer.from('IEND'))
+}
+
+async function waitForPngFile(pngPath, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs
+  let lastSize = -1
+  let stableCount = 0
+  while (Date.now() < deadline) {
+    if (existsSync(pngPath)) {
+      try {
+        const st = statSync(pngPath)
+        if (st.size > 24) {
+          const buf = await readFile(pngPath)
+          if (pngSize(buf) && hasPngEnd(buf) && st.size === lastSize) {
+            stableCount++
+            if (stableCount >= 2) return buf
+          } else {
+            stableCount = 0
+          }
+          lastSize = st.size
+        }
+      } catch {
+        /* 文件还在写入 */
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
+  return null
+}
+
+async function renderWithKoishiPuppeteer({ puppeteer, html, height, pngPath, logger }) {
+  const log = logger.child ? logger.child('render.puppeteer') : logger
+  const t0 = Date.now()
+  const page = await puppeteer.page()
+  try {
+    if (typeof page.setViewport === 'function') {
+      await page.setViewport({ width: CARD_WIDTH, height, deviceScaleFactor: 1 })
+    }
+    await page.setContent(html, { waitUntil: 'load' })
+    const raw = await page.screenshot({ path: pngPath, type: 'png', fullPage: false })
+    let buffer
+    if (existsSync(pngPath)) {
+      buffer = await readFile(pngPath)
+    } else if (Buffer.isBuffer(raw)) {
+      await writeFile(pngPath, raw)
+      buffer = raw
+    } else {
+      throw new Error('Koishi Puppeteer 截图未返回 PNG 数据')
+    }
+    const size = pngSize(buffer)
+    if (!size) throw new Error('Koishi Puppeteer 输出的不是有效 PNG')
+    log.info('Koishi Puppeteer 渲染完成', {
+      durationMs: Date.now() - t0,
+      width: size.width,
+      height: size.height,
+      bytes: buffer.length,
+    })
+    return { size, engine: 'koishi-puppeteer' }
+  } finally {
+    await page.close().catch(() => {})
+  }
+}
+
+async function renderWithLocalChrome({ chromePath, htmlPath, height, pngPath, logger }) {
+  const log = logger.child ? logger.child('render.chrome') : logger
+  const t0 = Date.now()
+  const chrome = await findChrome(chromePath)
+  const profileDir = await mkdtemp(join(tmpdir(), 'dsh-garrison-chrome-'))
+  let asyncChildPending = false
+  try {
+    const args = [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      ...(process.platform === 'win32' ? [] : ['--disable-dev-shm-usage']),
+      '--hide-scrollbars',
+      '--force-device-scale-factor=1',
+      '--force-color-profile=srgb',
+      '--no-first-run',
+      '--no-default-browser-check',
+      `--user-data-dir=${profileDir}`,
+      `--window-size=${CARD_WIDTH},${height}`,
+      '--virtual-time-budget=3000',
+      '--run-all-compositor-stages-before-draw',
+      `--screenshot=${pngPath}`,
+      pathToFileURL(htmlPath).href,
+    ]
+    log.debug('启动本地 Chromium/Edge 截图', { chrome, width: CARD_WIDTH, height })
+    await execFileAsync(chrome, args, { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 })
+
+    let buffer = null
+    try {
+      const immediate = await readFile(pngPath)
+      if (pngSize(immediate)) buffer = immediate
+    } catch {
+      /* Windows 下 Edge 主进程可能提前退出，子进程仍在写盘 */
+    }
+    if (!buffer && process.platform === 'win32') {
+      asyncChildPending = true
+      log.debug('等待 Windows 浏览器子进程完成 PNG 落盘')
+      buffer = await waitForPngFile(pngPath, 20_000)
+    }
+    if (!buffer) throw new Error('Chromium 截图没有生成 PNG 文件')
+    const size = pngSize(buffer)
+    if (!size) throw new Error('Chromium 输出的不是有效 PNG')
+    log.info('本地 Chromium/Edge 渲染完成', {
+      chrome,
+      durationMs: Date.now() - t0,
+      width: size.width,
+      height: size.height,
+      bytes: buffer.length,
+    })
+    return { size, engine: 'local-chrome' }
+  } finally {
+    const cleanup = () => rm(profileDir, { recursive: true, force: true }).catch(() => {})
+    if (asyncChildPending) setTimeout(cleanup, 1000)
+    else await cleanup()
+  }
+}
+
 /**
  * 用数据渲染一张完整战绩图。
- * @returns {Promise<{ pngPath: string, htmlPath: string, width: number, height: number, model: any }>}
+ * 识别到 Koishi puppeteer 服务时优先使用，失败或未安装时自动回退本地 Chromium/Edge。
+ * @returns {Promise<{ pngPath: string, htmlPath: string, width: number, height: number, engine: string, model: any }>}
  */
 export async function renderGarrisonPng({
   info,
   resources,
+  model: prebuiltModel,
   activityId,
   limit = 6,
   mode = 'all',
   qq = '',
   uid = '',
+  isOfficial,
   dataDir,
   chromePath,
+  puppeteer,
   fetchImpl,
   outDir,
+  logger,
 } = {}) {
   if (!dataDir) throw new Error('renderGarrisonPng 需要 dataDir')
-  const model = buildGarrisonModel({ info, resources, activityId, limit, mode, qq, uid })
-  const loader = createImageLoader({ cacheDir: join(dataDir, 'cache'), fetchImpl })
-  const assets = await loadAssets(model, loader)
+  const log = logger || noopLogger()
+  const model =
+    prebuiltModel ||
+    buildGarrisonModel({ info, resources, activityId, limit, mode, qq, uid, isOfficial })
+  const assetLog = log.child ? log.child('render.assets') : log
+  const loader = createImageLoader({ cacheDir: join(dataDir, 'cache'), fetchImpl, logger: assetLog })
+  const assets = await loadAssets(model, loader, { logger: assetLog })
   const html = buildGarrisonHtml(model, assets)
   const height = layoutHeight(model)
 
@@ -1011,39 +1353,25 @@ export async function renderGarrisonPng({
   const pngPath = join(targetDir, `${name}.png`)
   await writeFile(htmlPath, html, 'utf8')
 
-  const chrome = await findChrome(chromePath)
-  const profileDir = await mkdtemp(join(tmpdir(), 'dsh-garrison-chrome-'))
-  try {
-    await execFileAsync(chrome, [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--hide-scrollbars',
-      '--force-device-scale-factor=1',
-      '--force-color-profile=srgb',
-      '--no-first-run',
-      '--no-default-browser-check',
-      `--user-data-dir=${profileDir}`,
-      `--window-size=${CARD_WIDTH},${height}`,
-      '--virtual-time-budget=3000',
-      '--run-all-compositor-stages-before-draw',
-      `--screenshot=${pngPath}`,
-      pathToFileURL(htmlPath).href,
-    ], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 })
-  } finally {
-    await rm(profileDir, { recursive: true, force: true }).catch(() => {})
+  let rendered = null
+  if (puppeteer && typeof puppeteer.page === 'function') {
+    try {
+      rendered = await renderWithKoishiPuppeteer({ puppeteer, html, height, pngPath, logger: log })
+    } catch (error) {
+      log.warn('Koishi Puppeteer 渲染失败，自动回退本地浏览器截图', { error })
+    }
   }
-
-  let buffer
-  try {
-    buffer = await readFile(pngPath)
-  } catch {
-    throw new Error('Chromium 截图没有生成 PNG 文件')
+  if (!rendered) {
+    rendered = await renderWithLocalChrome({ chromePath, htmlPath, height, pngPath, logger: log })
   }
-  const size = pngSize(buffer)
-  if (!size) throw new Error('Chromium 输出的不是有效 PNG')
-  return { pngPath, htmlPath, width: size.width, height: size.height, model }
+  return {
+    pngPath,
+    htmlPath,
+    width: rendered.size.width,
+    height: rendered.size.height,
+    engine: rendered.engine,
+    model,
+  }
 }
 
 

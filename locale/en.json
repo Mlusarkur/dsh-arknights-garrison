@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Arknights Stronghold Protocol stats",
-    "description": "Queries Stronghold Protocol records from Skland using the bound Skland credentials and renders a shareable stats image. In QQ, the command “查询战绩” looks up the speaker’s binding (and sends a QR code to bind if needed). Enabling qqCommand lets the plugin listen directly to OneBot private messages and group messages that mention the bot, and reply without involving the model; supports filtering by QQ, UID, and match type."
+    "description": "Koishi & DSH compatible plugin that queries Arknights Stronghold Protocol records from Skland and renders a shareable stats card with operator avatars. Supports QR binding, Koishi Puppeteer with local Chrome/Edge fallback, and traceable daily log files."
   }
 }

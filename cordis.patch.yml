@@ -16,7 +16,7 @@
 #
 # 需要的话，在 profile 的 cordis.patch.yml 里按 id 覆盖：
 #   - id: arknights-garrison
-#     name: dsh-arknights-garrison
+#     name: '@mlusarkur/koishi-plugin-arknights-garrison'
 #     config:
 #       sklandDir: /home/ubuntu/.dsh/worlds/default/skland
 #       dataDir: /home/ubuntu/.dsh/arknights-garrison
@@ -25,5 +25,5 @@
 #       oneBotConfig: /home/ubuntu/snowluma/data/config/onebot.json
 - insert:
     - id: arknights-garrison
-      name: dsh-arknights-garrison
+      name: '@mlusarkur/koishi-plugin-arknights-garrison'
       config: {}

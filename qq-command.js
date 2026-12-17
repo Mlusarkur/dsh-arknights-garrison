@@ -154,7 +154,7 @@ function readBase64(filePath) {
   }
 }
 
-async function sendReply({ cfg, cmd, result }) {
+async function sendReply({ cfg, cmd, result, logger }) {
   const identity = identityOfCommand(cmd)
   const group = cmd.conversationType === 'group'
   const prefix = group
@@ -169,32 +169,39 @@ async function sendReply({ cfg, cmd, result }) {
 
   if (result?.ok && result.needBinding) {
     const imageUrl = String(result.qrUrl || '')
-    if (imageUrl) attempts.push([...prefix, { type: 'image', data: { file: imageUrl } }, { type: 'text', data: { text } }])
+    if (imageUrl) attempts.push({ mode: 'qr-url', segments: [...prefix, { type: 'image', data: { file: imageUrl } }, { type: 'text', data: { text } }] })
     const base64 = readBase64(result.qrPath)
-    if (base64) attempts.push([...prefix, { type: 'image', data: { file: `base64://${base64}` } }, { type: 'text', data: { text } }])
-    attempts.push([...prefix, { type: 'text', data: { text: bindingText({ ...result, qrUrl: undefined }, { group }) } }])
+    if (base64) attempts.push({ mode: 'qr-base64', segments: [...prefix, { type: 'image', data: { file: `base64://${base64}` } }, { type: 'text', data: { text } }] })
+    attempts.push({ mode: 'qr-text', segments: [...prefix, { type: 'text', data: { text: bindingText({ ...result, qrUrl: undefined }, { group }) } }] })
   } else if (result?.ok) {
     const imageUrl = String(result.imageUrl || '')
-    if (imageUrl) attempts.push([...prefix, { type: 'image', data: { file: imageUrl } }, { type: 'text', data: { text } }])
+    if (imageUrl) attempts.push({ mode: 'img-url', segments: [...prefix, { type: 'image', data: { file: imageUrl } }, { type: 'text', data: { text } }] })
     const base64 = readBase64(result.pngPath)
-    if (base64) attempts.push([...prefix, { type: 'image', data: { file: `base64://${base64}` } }, { type: 'text', data: { text } }])
-    attempts.push([...prefix, { type: 'text', data: { text } }])
+    if (base64) attempts.push({ mode: 'img-base64', segments: [...prefix, { type: 'image', data: { file: `base64://${base64}` } }, { type: 'text', data: { text } }] })
+    attempts.push({ mode: 'text', segments: [...prefix, { type: 'text', data: { text } }] })
   } else {
-    attempts.push([...prefix, { type: 'text', data: { text } }])
+    attempts.push({ mode: 'error-text', segments: [...prefix, { type: 'text', data: { text } }] })
   }
 
   let lastError
-  for (const segments of attempts) {
+  for (const attempt of attempts) {
     try {
-      return await sendOneBotMessage({
+      const sent = await sendOneBotMessage({
         accountId: cmd.accountId,
         identity,
-        segments,
+        segments: attempt.segments,
         configPath: cfg.oneBotConfig,
         fetchImpl: cfg.fetchImpl,
+        logger,
       })
+      return { ...sent, deliveryMode: attempt.mode }
     } catch (error) {
       lastError = error
+      logger?.warn?.('OneBot 尝试发送失败，切换下一种方式', {
+        mode: attempt.mode,
+        qq: cmd.qq,
+        error: safeError(error),
+      })
     }
   }
   throw lastError || new Error('回复没有发送出去')
@@ -233,9 +240,20 @@ export function startQqCommandBot({ cfg, execute, logger = console }) {
   if (!qcfg?.enabled) return inert
   if (typeof execute !== 'function') return inert
   const accountId = String(qcfg.accountId || '').trim()
-  const warn = (text) => {
+  const isStructured = typeof logger?.child === 'function'
+  const log = isStructured ? logger.child('qq.ws') : null
+  const info = (text, meta) => {
     try {
-      logger?.warn?.(`[arknights-garrison] ${text}`)
+      if (log) log.info(text, meta)
+      else logger?.info?.(`[arknights-garrison] ${text}`)
+    } catch {
+      console.info(`[arknights-garrison] ${text}`)
+    }
+  }
+  const warn = (text, meta) => {
+    try {
+      if (log) log.warn(text, meta)
+      else logger?.warn?.(`[arknights-garrison] ${text}`)
     } catch {
       console.warn(`[arknights-garrison] ${text}`)
     }
@@ -245,13 +263,7 @@ export function startQqCommandBot({ cfg, execute, logger = console }) {
     return inert
   }
   const command = qcfg.command ? String(qcfg.command) : DEFAULT_COMMAND
-  try {
-    logger?.info?.(
-      `[arknights-garrison] QQ 指令入口启动（账号 ${accountId}，指令「${command}」，私聊或群聊 @ 我）`,
-    )
-  } catch {
-    /* 日志失败不影响启动 */
-  }
+  info(`QQ 指令入口启动（账号 ${accountId}，指令「${command}」，私聊或群聊 @ 我）`, { accountId, command })
   let stopped = false
   let socket = null
   let connecting = false
@@ -263,6 +275,7 @@ export function startQqCommandBot({ cfg, execute, logger = console }) {
     if (stopped || retryTimer) return
     const wait = retryDelay
     retryDelay = Math.min(Math.round(retryDelay * 1.6), RECONNECT_MAX_MS)
+    info(`计划 ${wait}ms 后重连 OneBot WS`, { waitMs: wait })
     retryTimer = setTimeout(() => {
       retryTimer = null
       void connect()
@@ -277,22 +290,25 @@ export function startQqCommandBot({ cfg, execute, logger = console }) {
       result = { ok: false, error: safeError(error) }
     }
     try {
-      await sendReply({ cfg, cmd, result })
-      try {
-        const where =
-          cmd.conversationType === 'group'
-            ? `群 ${cmd.conversationId} 里的 QQ ${cmd.qq}`
-            : `QQ ${cmd.qq}`
-        logger?.info?.(
-          `[arknights-garrison] 已处理 ${where} 的「${command}」指令（${
-            result?.ok ? (result.needBinding ? '发送绑定二维码' : '发送战绩') : '发送失败提示'
-          }）`,
-        )
-      } catch {
-        /* 日志失败不影响回复 */
-      }
+      const sent = await sendReply({ cfg, cmd, result, logger: log || undefined })
+      const where =
+        cmd.conversationType === 'group'
+          ? `群 ${cmd.conversationId} 里的 QQ ${cmd.qq}`
+          : `QQ ${cmd.qq}`
+      info(
+        `已处理 ${where} 的「${command}」指令（${
+          result?.ok ? (result.needBinding ? '发送绑定二维码' : '发送战绩') : '发送失败提示'
+        }）`,
+        {
+          qq: cmd.qq,
+          conversationType: cmd.conversationType,
+          conversationId: cmd.conversationId,
+          deliveryMode: sent?.deliveryMode,
+          traceId: result?.traceId,
+        },
+      )
     } catch (error) {
-      warn(`指令回复发送失败（QQ ${cmd.qq}）：${safeError(error)}`)
+      warn(`指令回复发送失败（QQ ${cmd.qq}）：${safeError(error)}`, { qq: cmd.qq, traceId: result?.traceId })
     }
   }
 
@@ -304,6 +320,7 @@ export function startQqCommandBot({ cfg, execute, logger = console }) {
       const endpoint = await findOneBotEndpoint(accountId, {
         configPath: cfg.oneBotConfig,
         fetchImpl: cfg.fetchImpl,
+        logger: log || undefined,
       })
       if (stopped) return
       if (!endpoint?.http) throw new Error('没找到这个 QQ 账号的 OneBot 配置')
@@ -314,11 +331,7 @@ export function startQqCommandBot({ cfg, execute, logger = console }) {
       ws.addEventListener('open', () => {
         if (stopped || socket !== ws) return
         retryDelay = RECONNECT_MIN_MS
-        try {
-          logger?.info?.(`[arknights-garrison] QQ 指令监听已连接（账号 ${accountId}）`)
-        } catch {
-          console.info(`[arknights-garrison] QQ 指令监听已连接（账号 ${accountId}）`)
-        }
+        info(`QQ 指令监听已连接（账号 ${accountId}）`, { accountId })
       })
       ws.addEventListener('message', (event) => {
         if (stopped || socket !== ws) return

@@ -6,6 +6,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { noopLogger } from './logger.js'
 
 const SEND_TIMEOUT_MS = 15_000
 const PROBE_TIMEOUT_MS = 4_000
@@ -114,23 +115,33 @@ const endpointCache = new Map()
  * 按机器人 QQ 找对应的 OneBot 配置（含 HTTP 与 WS 信息）。
  * 找不到返回 null。
  */
-export async function findOneBotEndpoint(accountId, { configPath = '', fetchImpl = globalThis.fetch } = {}) {
+export async function findOneBotEndpoint(accountId, { configPath = '', fetchImpl = globalThis.fetch, logger } = {}) {
   const key = String(accountId ?? '').trim()
   if (!key) return null
   if (endpointCache.has(key)) return endpointCache.get(key)
-  for (const file of candidateConfigs(configPath)) {
+  const log = logger || noopLogger()
+  const files = candidateConfigs(configPath)
+  log.debug('开始探测 OneBot 端点', { accountId: key, candidates: files.length })
+  for (const file of files) {
     const endpoint = readEndpoint(file)
     if (!endpoint?.http) continue
     try {
       const owner = await probeAccount(endpoint.http, fetchImpl)
       if (owner === key) {
         endpointCache.set(key, endpoint)
+        log.info('匹配到 OneBot 端点', {
+          accountId: key,
+          configPath: file,
+          httpPort: endpoint.http.port,
+          wsPort: endpoint.ws?.port,
+        })
         return endpoint
       }
     } catch {
       /* 这个配置的端口没开或不对，试下一个 */
     }
   }
+  log.warn('未探测到匹配的 OneBot 端点', { accountId: key, candidates: files.length })
   return null
 }
 
@@ -148,9 +159,11 @@ export async function sendOneBotMessage({
   segments,
   configPath = '',
   fetchImpl = globalThis.fetch,
+  logger,
 }) {
+  const log = logger || noopLogger()
   if (!Array.isArray(segments) || !segments.length) throw new Error('没有可发送的消息内容')
-  const endpoint = await findOneBotEndpoint(accountId, { configPath, fetchImpl })
+  const endpoint = await findOneBotEndpoint(accountId, { configPath, fetchImpl, logger: log })
   if (!endpoint?.http) throw new Error('没找到这个 QQ 账号的 OneBot HTTP 配置（发不了消息）')
   const group = identity?.conversationType === 'group'
   const conversationId = String(identity?.conversationId ?? '')
@@ -165,6 +178,7 @@ export async function sendOneBotMessage({
   }
   const headers = { 'content-type': 'application/json' }
   if (endpoint.http.accessToken) headers.authorization = `Bearer ${endpoint.http.accessToken}`
+  const t0 = Date.now()
   let response
   try {
     response = await fetchImpl(`http://127.0.0.1:${endpoint.http.port}/${action}`, {
@@ -174,17 +188,44 @@ export async function sendOneBotMessage({
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     })
   } catch (error) {
+    log.error('OneBot HTTP 发送连接失败', {
+      action,
+      port: endpoint.http.port,
+      durationMs: Date.now() - t0,
+      error,
+    })
     throw new Error(`连不上 OneBot HTTP（${endpoint.http.port}）：${String(error?.message || error)}`)
   }
   const data = await response.json().catch(() => null)
   if (!response.ok || data?.status === 'failed' || (data?.retcode ?? 0) !== 0) {
+    log.warn('OneBot HTTP 拒绝消息', {
+      action,
+      port: endpoint.http.port,
+      status: response.status,
+      retcode: data?.retcode,
+      durationMs: Date.now() - t0,
+    })
     throw new Error(`OneBot 拒了这条：${JSON.stringify(data ?? {}).slice(0, 160)}`)
   }
-  return { messageId: String(data?.data?.message_id ?? ''), server: endpoint.http.port }
+  const messageId = String(data?.data?.message_id ?? '')
+  log.info('OneBot HTTP 发送成功', {
+    action,
+    target: conversationId,
+    messageId,
+    durationMs: Date.now() - t0,
+  })
+  return { messageId, server: endpoint.http.port }
 }
 
 /** 把图片直接发到当前 QQ 会话（私聊或群）。 */
-export async function pushImageToOneBot({ accountId, identity, imageUrl, configPath = '', fetchImpl = globalThis.fetch }) {
+export async function pushImageToOneBot({
+  accountId,
+  identity,
+  imageUrl,
+  configPath = '',
+  fetchImpl = globalThis.fetch,
+  logger,
+}) {
   const url = String(imageUrl ?? '')
   if (!/^https?:\/\//i.test(url)) throw new Error('缺少能被 QQ 访问的图片地址')
   return sendOneBotMessage({
@@ -193,5 +234,6 @@ export async function pushImageToOneBot({ accountId, identity, imageUrl, configP
     segments: [{ type: 'image', data: { file: url } }],
     configPath,
     fetchImpl,
+    logger,
   })
 }

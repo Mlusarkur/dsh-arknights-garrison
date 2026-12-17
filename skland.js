@@ -5,6 +5,7 @@ import { createHash, createHmac } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { noopLogger } from './logger.js'
 
 export const SKLAND_UA =
   'Skland/1.32.1 (com.hypergryph.skland; build:103201004; Android 33; ) Okhttp/4.11.0'
@@ -140,11 +141,50 @@ export function saveSklandBinding({ sklandDir, qq, token }) {
     const tmp = join(dir, `.bindings.${process.pid}.${Date.now()}.tmp`)
     writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 })
     renameSync(tmp, file)
-    chmodSync(file, 0o600)
+    try {
+      chmodSync(file, 0o600)
+    } catch {
+      /* Windows 或特殊文件系统不支持 chmod 时忽略 */
+    }
   } catch (error) {
     throw new SklandError(`写森空岛绑定表失败（${file}）：${error.message}`)
   }
   return { file, qq: key }
+}
+
+/** 从 bindings.json 删除指定账号绑定（保留其他账号）。 */
+export function removeSklandBinding({ sklandDir, qq }) {
+  const dir = sklandDir || defaultSklandDir()
+  const key = qq === undefined || qq === null ? '' : String(qq).trim()
+  if (!key) return { removed: false, file: join(dir, 'bindings.json') }
+  const file = join(dir, 'bindings.json')
+  let raw
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { removed: false, file }
+    throw new SklandError(`读不到森空岛绑定表（${file}）：${error.message}`)
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { removed: false, file }
+  const matchKey = Object.prototype.hasOwnProperty.call(raw, key)
+    ? key
+    : Object.keys(raw).find((k) => String(k) === key)
+  if (!matchKey) return { removed: false, file }
+  delete raw[matchKey]
+  try {
+    mkdirSync(dir, { recursive: true })
+    const tmp = join(dir, `.bindings.${process.pid}.${Date.now()}.tmp`)
+    writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 })
+    renameSync(tmp, file)
+    try {
+      chmodSync(file, 0o600)
+    } catch {
+      /* ignore on Windows */
+    }
+  } catch (error) {
+    throw new SklandError(`更新森空岛绑定表失败（${file}）：${error.message}`)
+  }
+  return { removed: true, file, qq: key }
 }
 
 async function hypergryphJson(url, { method = 'GET', body, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
@@ -182,7 +222,9 @@ async function hypergryphJson(url, { method = 'GET', body, fetchImpl = globalThi
 }
 
 /** 生成森空岛扫码登录二维码（scanId / scanUrl）。 */
-export async function createScanLogin({ fetchImpl } = {}) {
+export async function createScanLogin({ fetchImpl, logger } = {}) {
+  const log = logger || noopLogger()
+  const t0 = Date.now()
   const json = await hypergryphJson(SCAN_LOGIN_URL, {
     method: 'POST',
     body: { appCode: APP_CODE },
@@ -190,34 +232,52 @@ export async function createScanLogin({ fetchImpl } = {}) {
   })
   const data = json?.data || {}
   if (!data.scanId || !data.scanUrl) {
+    log.warn('申请扫码二维码失败', { durationMs: Date.now() - t0, msg: json?.msg || json?.message || '' })
     throw new SklandError(`拿森空岛登录二维码失败：${json?.msg || json?.message || '接口没有返回二维码'}`)
   }
-  return { scanId: String(data.scanId), scanUrl: String(data.scanUrl) }
+  const scanId = String(data.scanId)
+  log.info('申请扫码二维码成功', { durationMs: Date.now() - t0, scanIdPrefix: scanId.slice(0, 8) })
+  return { scanId, scanUrl: String(data.scanUrl) }
 }
 
 /** 查二维码状态：0 已确认，100 未扫，101 已扫待确认，102 已失效。 */
-export async function fetchScanStatus(scanId, { fetchImpl } = {}) {
+export async function fetchScanStatus(scanId, { fetchImpl, logger } = {}) {
+  const log = logger || noopLogger()
+  const t0 = Date.now()
   const url = `${SCAN_STATUS_URL}?scanId=${encodeURIComponent(String(scanId))}`
   const json = await hypergryphJson(url, { fetchImpl })
   const rawStatus = json?.status ?? json?.data?.status
   const status = rawStatus === undefined || rawStatus === null ? -1 : Number(rawStatus)
+  const msg = String(json?.msg || json?.message || '')
+  log.debug('查询扫码状态', {
+    durationMs: Date.now() - t0,
+    scanIdPrefix: String(scanId).slice(0, 8),
+    status,
+    msg: msg || undefined,
+  })
   return {
     status,
     scanCode: String(json?.data?.scanCode ?? json?.scanCode ?? ''),
-    msg: String(json?.msg || json?.message || ''),
+    msg,
   }
 }
 
 /** 已确认的二维码换 token。 */
-export async function exchangeScanToken(scanCode, { fetchImpl } = {}) {
+export async function exchangeScanToken(scanCode, { fetchImpl, logger } = {}) {
+  const log = logger || noopLogger()
   if (!scanCode) throw new SklandError('森空岛扫码确认了但没有返回 scanCode')
+  const t0 = Date.now()
   const json = await hypergryphJson(SCAN_TOKEN_URL, {
     method: 'POST',
     body: { scanCode: String(scanCode) },
     fetchImpl,
   })
   const token = json?.data?.token ?? json?.token
-  if (!token) throw new SklandError(`森空岛扫码换 token 失败：${json?.msg || json?.message || '没有返回 token'}`)
+  if (!token) {
+    log.warn('扫码换取 token 失败', { durationMs: Date.now() - t0, msg: json?.msg || json?.message || '' })
+    throw new SklandError(`森空岛扫码换 token 失败：${json?.msg || json?.message || '没有返回 token'}`)
+  }
+  log.info('扫码换取 token 成功', { durationMs: Date.now() - t0 })
   return String(token)
 }
 
@@ -229,11 +289,12 @@ function reasonOf(error) {
 }
 
 export class SklandClient {
-  constructor(token, { fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  constructor(token, { fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS, logger } = {}) {
     if (!token || typeof token !== 'string') throw new SklandError('缺少森空岛 token')
     this.token = token.trim()
     this.fetchImpl = fetchImpl
     this.timeoutMs = timeoutMs
+    this.logger = logger || noopLogger()
     this.cred = ''
     this.signKey = ''
     this.userId = ''
@@ -275,6 +336,8 @@ export class SklandClient {
   }
 
   async login() {
+    const authLog = this.logger.child ? this.logger.child('skland.auth') : this.logger
+    const t0 = Date.now()
     const grant = await this.requestJson(GRANT_URL, {
       method: 'POST',
       headers: {
@@ -286,6 +349,10 @@ export class SklandClient {
     // 这个接口没有顶层 code，成功与否只看 data.code
     const code = grant?.data?.code
     if (!code) {
+      authLog.warn('鹰角通行证换取 grant code 失败', {
+        durationMs: Date.now() - t0,
+        message: grant?.message || grant?.msg || '',
+      })
       throw new SklandError(
         `鹰角通行证登录失败：${grant?.message || '没有返回 grant code'}（凭证可能过期了，重新扫码绑定一下）`,
       )
@@ -300,12 +367,17 @@ export class SklandClient {
     })
     const data = cred?.data
     if (!data?.cred || !data?.token) {
+      authLog.warn('换取森空岛 cred 失败', {
+        durationMs: Date.now() - t0,
+        message: cred?.message || cred?.msg || '',
+      })
       throw new SklandError(`换取森空岛 cred 失败：${cred?.message || '没有返回 cred'}`)
     }
     this.cred = data.cred
     this.signKey = data.token
     this.userId = String(data.userId ?? '')
     this.credAt = Date.now()
+    authLog.info('森空岛登录鉴权成功', { durationMs: Date.now() - t0, userId: this.userId })
   }
 
   async ensureAuth(force = false) {
@@ -331,6 +403,7 @@ export class SklandClient {
   }
 
   async get(path, query = {}) {
+    const apiLog = this.logger.child ? this.logger.child('skland.api') : this.logger
     const pairs = Array.isArray(query) ? query : Object.entries(query || {})
     const queryString = pairs
       .filter(([, value]) => value !== undefined && value !== null)
@@ -348,18 +421,34 @@ export class SklandClient {
       return this.requestJson(url, { headers })
     }
 
+    const t0 = Date.now()
+    let retried = false
     let json = await once()
     if (json?.code !== 0) {
       // cred 可能失效，换一次 cred 再试；还不行就把错误原文抛出去
+      retried = true
+      apiLog.warn('森空岛接口返回非 0，尝试刷新 cred 重试', {
+        path,
+        code: json?.code,
+        message: json?.message || '',
+      })
       await this.ensureAuth(true)
       json = await once()
     }
     if (json?.code !== 0) {
+      apiLog.error('森空岛接口调用失败', {
+        path,
+        durationMs: Date.now() - t0,
+        retried,
+        code: json?.code,
+        message: json?.message || '未知错误',
+      })
       throw new SklandError(
         `森空岛接口返回错误${json?.code != null ? `（code ${json.code}）` : ''}：${json?.message || '未知错误'}`,
         { code: json?.code, path },
       )
     }
+    apiLog.debug('森空岛接口请求成功', { path, durationMs: Date.now() - t0, retried })
     return json.data
   }
 
