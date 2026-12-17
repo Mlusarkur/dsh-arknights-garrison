@@ -1,0 +1,28 @@
+{
+  "name": "dsh-arknights-garrison",
+  "version": "0.3.2",
+  "description": "查询明日方舟「卫戍协议」战绩并渲染战绩长图的 DSH 插件；QQ 指令「查询战绩」自动识别森空岛绑定，未绑定会发二维码引导扫码，出图后直接发到 QQ。可开启 qqCommand，由插件直接监听 OneBot 私聊和群聊 @ 指令并回复，不经过模型。",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "arknights",
+    "skland",
+    "garrison",
+    "stronghold-protocol"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

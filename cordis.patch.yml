@@ -1,0 +1,29 @@
+# 明日方舟卫戍协议战绩 —— 插件包自带的默认配置
+#
+# 凭证默认沿用森空岛签到插件的目录（~/.dsh/worlds/default/skland）：
+#   - QQ 里按发言人 QQ 读 bindings.json 对应 token；没绑定会发二维码，引导用户扫码绑定
+#   - 传 qq 时读 bindings.json 里对应 QQ 的 token
+#   - 不传 qq、也不在 QQ 里时读 token.json，读不到再尝试绑定表里唯一的账号
+# 渲染缓存、资源缓存、扫码状态和输出图片默认在 ~/.dsh/arknights-garrison。
+# QQ 里出图后，用 OneBot HTTP 直接把图（和扫码二维码）发到当前会话；
+# 找不到 OneBot 时退回 [[img:URL]] 标记，由回复里的图片链接发图。
+# 想让插件自己直接处理 QQ 指令（私聊或群里 @ 机器人）、完全不经过模型回复，在 profile 里加：
+#   qqCommand:
+#     enabled: true
+#     accountId: '1362216081'   # 机器人 QQ 号
+#     # command: 查询战绩          # 可选，默认就是「查询战绩」
+#     # wsUrl / accessToken       # 可选，不填用 OneBot 配置的 wsServers
+#
+# 需要的话，在 profile 的 cordis.patch.yml 里按 id 覆盖：
+#   - id: arknights-garrison
+#     name: dsh-arknights-garrison
+#     config:
+#       sklandDir: /home/ubuntu/.dsh/worlds/default/skland
+#       dataDir: /home/ubuntu/.dsh/arknights-garrison
+#       chromePath: /home/ubuntu/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome
+#       publicBaseUrl: http://10.2.0.12:8083
+#       oneBotConfig: /home/ubuntu/snowluma/data/config/onebot.json
+- insert:
+    - id: arknights-garrison
+      name: dsh-arknights-garrison
+      config: {}
